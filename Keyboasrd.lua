@@ -519,59 +519,7 @@ local function tsStopCursor(input, doClick)
 	end
 end
 
--- معالج لمسة جديدة على الشاشة
-UserInputService.TouchStarted:Connect(function(input, gpe)
-	if gpe or editMode then return end
-
-	-- تجميد اللمس
-	if touchFrozen then return end
-
-	local sp = tsScreenPos(input)
-
-	-- فوق زر أو جويستك؟ تجاهل (الزر يتعامل معه بنفسه)
-	if blockedAt(sp) then return end
-
-	-- حدود المنطقة
-	local z = CONFIG.TOUCH_ZONE
-	if z then
-		local cam = Workspace.CurrentCamera
-		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
-		if sp.X < vp.X * z[1] or sp.Y < vp.Y * z[2]
-			or sp.X > vp.X * z[3] or sp.Y > vp.Y * z[4] then
-			return
-		end
-	end
-
-	-- أول إصبع في منطقة فاضية = ماوس
-	if not TS.cursor then
-		tsStartCursor(input)
-		-- في وضع Tap: ننقل الماوس لمكان اللمسة مباشرة
-		if touchMode == "tap" and not rightHeld and not effectiveLock then
-			virtualCursor = sp
-			sendMove(sp)
-			-- كليك سريع
-			task.spawn(function()
-				sendClick(sp, true)
-				task.wait(0.03)
-				sendClick(sp, false)
-			end)
-		end
-		return
-	end
-
-	-- ثاني إصبع في منطقة فاضية = كاميرا (بدون RClick زر مستقل)
-	if not TS.camera then
-		tsStartCamera(input)
-		return
-	end
-
-	-- ثالث فأكثر: تجاهل
-end)
-
--- معالج تحريك الأصابع
-UserInputService.TouchMoved:Connect(function(input, gpe)
-	if gpe or editMode then return end
-
+local function tsHandleMove(input)
 	local pos = Vector2.new(input.Position.X, input.Position.Y)
 
 	-- إصبع الكاميرا
@@ -588,12 +536,10 @@ UserInputService.TouchMoved:Connect(function(input, gpe)
 		TS.cursorLastPos = pos
 
 		if effectiveLock then
-			-- مقفول: السحب يحرك الكاميرا لو ما فيه إصبع كاميرا
 			if not TS.camera and not camNeedsRClick() then
 				pendingDelta += delta * CONFIG.CAMERA_SPEED * camSens()
 			end
 		elseif touchMode == "pad" then
-			-- تراك باد: نحرك المؤشر الوهمي مع تجنب الأزرار
 			local vp = Workspace.CurrentCamera.ViewportSize
 			local nx = math.clamp(virtualCursor.X + delta.X * CONFIG.PAD_SPEED, 0, vp.X)
 			local ny = math.clamp(virtualCursor.Y + delta.Y * CONFIG.PAD_SPEED, 0, vp.Y)
@@ -606,35 +552,89 @@ UserInputService.TouchMoved:Connect(function(input, gpe)
 			end
 			sendMoveThrottled(virtualCursor)
 		else
-			-- لمس مباشر: المؤشر يتبع الإصبع
 			local sp = tsScreenPos(input)
 			virtualCursor = sp
 			sendMoveThrottled(sp)
 		end
 	end
+end
+
+-- touchLayer يستقبل كل لمسات الشاشة الفاضية
+touchLayer.InputBegan:Connect(function(input)
+	if editMode or not isPress(input) then return end
+	if touchFrozen then return end
+
+	local sp = tsScreenPos(input)
+	if blockedAt(sp) then return end
+
+	local z = CONFIG.TOUCH_ZONE
+	if z then
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+		if sp.X < vp.X * z[1] or sp.Y < vp.Y * z[2]
+			or sp.X > vp.X * z[3] or sp.Y > vp.Y * z[4] then
+			return
+		end
+	end
+
+	-- أول إصبع = ماوس
+	if not TS.cursor then
+		tsStartCursor(input)
+		if touchMode == "tap" and not rightHeld and not effectiveLock then
+			virtualCursor = sp
+			sendMove(sp)
+			local startT = os.clock()
+			local startPos = Vector2.new(input.Position.X, input.Position.Y)
+			held[touchLayer] = {
+				input = input,
+				release = function()
+					local moved = (Vector2.new(input.Position.X, input.Position.Y) - startPos).Magnitude
+					if os.clock() - startT < 0.25 and moved < 12 then
+						local p = virtualCursor
+						task.spawn(function()
+							sendClick(p, true)
+							task.wait(0.03)
+							sendClick(p, false)
+						end)
+					end
+					TS.cursor = nil
+					TS.cursorLastPos = nil
+				end,
+			}
+		else
+			held[touchLayer] = {
+				input = input,
+				release = function()
+					-- تراك باد: لمسة سريعة = كليك
+					if touchMode == "pad" and not effectiveLock and not rightHeld then
+						local p = virtualCursor
+						task.spawn(function()
+							sendClick(p, true)
+							task.wait(0.03)
+							sendClick(p, false)
+						end)
+					end
+					TS.cursor = nil
+					TS.cursorLastPos = nil
+				end,
+			}
+		end
+		return
+	end
+
+	-- ثاني إصبع = كاميرا
+	if not TS.camera then
+		tsStartCamera(input)
+		return
+	end
+	-- ثالث فأكثر: تجاهل
 end)
 
--- معالج رفع الإصبع
-UserInputService.TouchEnded:Connect(function(input, gpe)
+touchLayer.InputEnded:Connect(function(input)
 	if input == TS.camera then
 		tsStopCamera()
 		return
 	end
-	if input == TS.cursor then
-		-- لمسة سريعة في تراك باد = كليك
-		local doClick = (touchMode == "pad" and not effectiveLock and not rightHeld)
-		tsStopCursor(input, doClick)
-		-- لو فيه إصبع كاميرا شغّال، الماوس الحالي يتحوّل لماوس
-		-- (يصير تلقائياً في TouchStarted القادم)
-	end
-end)
-
--- نبقي touchLayer للأزرار والجويستك فقط (ما يعالج لمسات التراك باد بعد الآن)
-touchLayer.InputBegan:Connect(function(input)
-	-- touchLayer الحين للأزرار فقط، التراك باد يتعامل معه TouchStarted
-end)
-
-touchLayer.InputEnded:Connect(function(input)
 	local h = held[touchLayer]
 	if h and h.input == input then
 		releaseBtn(touchLayer)
@@ -643,10 +643,7 @@ touchLayer.InputEnded:Connect(function(input)
 end)
 
 UserInputService.InputChanged:Connect(function(input)
-	local ht = held[touchLayer]
-	if ht and input == ht.input and ht.update then
-		ht.update()
-	end
+	tsHandleMove(input)
 end)
 
 -- ========== قفل الماوس + منظور أول + تدوير الكاميرا ==========
