@@ -3158,4 +3158,476 @@ do
 	local function padMouse(button, down)
 		local cam = Workspace.CurrentCamera
 		if not cam then return end
-		local c = effectiveLock
+		local c = effectiveLock and virtualCursor or (cam.ViewportSize / 2)
+		passFlash()
+		local p = mp(c)
+		VirtualInputManager:SendMouseMoveEvent(p.X, p.Y, game)
+		VirtualInputManager:SendMouseButtonEvent(p.X, p.Y, button, down, game, 0)
+	end
+
+	local function holdScroll(forwards)
+		local token = 0
+		return {
+			down = function()
+				token += 1
+				local my = token
+				task.spawn(function()
+					while token == my do
+						local cam = Workspace.CurrentCamera
+						local c = cam and (cam.ViewportSize / 2) or virtualCursor
+						local p = mp(c)
+						VirtualInputManager:SendMouseWheelEvent(p.X, p.Y, forwards, game)
+						task.wait(0.1)
+					end
+				end)
+			end,
+			up = function() token += 1 end,
+		}
+	end
+
+	local padActions = {
+		shiftlock = { down = function() setShiftLock(not lockOn) end },
+		aimhold = { down = function() setAim(true) end, up = function() setAim(false) end },
+		aimtoggle = { down = function() setAim(not aimOn) end },
+		fire = { down = function() padMouse(0, true) end, up = function() padMouse(0, false) end },
+		rclick = { down = function() padMouse(1, true) end, up = function() padMouse(1, false) end },
+		mclick = { down = function() padMouse(2, true) end, up = function() padMouse(2, false) end },
+		settings = { down = function() panel.Visible = not panel.Visible end },
+		zoomin = holdScroll(true),
+		zoomout = holdScroll(false),
+		unstick = { down = function()
+			releaseAll()
+			if aimOn then setAim(false) end
+			rightHeld = false
+			pendingDelta = Vector2.zero
+			if not effectiveLock then
+				UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			end
+			local cam = Workspace.CurrentCamera
+			local c = cam and (cam.ViewportSize / 2) or virtualCursor
+			local p = mp(c)
+			for b = 0, 2 do
+				VirtualInputManager:SendMouseButtonEvent(p.X, p.Y, b, false, game, 0)
+			end
+		end },
+	}
+
+	local function resolve(act)
+		if padActions[act] then return padActions[act] end
+		local k = type(act) == "string" and act:match("^key:(%w+)$")
+		if k then
+			local ok, kc = pcall(function() return Enum.KeyCode[k] end)
+			if ok and kc then
+				local a = {
+					down = function() VirtualInputManager:SendKeyEvent(true, kc, false, game) end,
+					up = function() VirtualInputManager:SendKeyEvent(false, kc, false, game) end,
+				}
+				padActions[act] = a
+				return a
+			end
+		end
+		return nil
+	end
+
+	-- كل أزرار يد سوني/Xbox (الحالة تتحدد وقت الضغط من state.pad.map، فالتغيير من الإعدادات يشتغل فورًا)
+	local PAD_BUTTONS = {
+		"ButtonA", "ButtonB", "ButtonX", "ButtonY", "ButtonL1", "ButtonR1", "ButtonL2", "ButtonR2",
+		"ButtonL3", "ButtonR3", "ButtonSelect", "ButtonStart", "DPadUp", "DPadDown", "DPadLeft", "DPadRight",
+	}
+	local keys = {}
+	for _, name in ipairs(PAD_BUTTONS) do
+		local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+		if ok and kc then table.insert(keys, kc) end
+	end
+
+	if #keys > 0 then
+		ContextActionService:BindActionAtPriority("MC_Pad", function(_, inputState, input)
+			if state.pad.Enabled then
+				local act = state.pad.map[input.KeyCode.Name]
+				if act and act ~= "" and not (act == "fire" and not state.pad.FireR2) then
+					local a = resolve(act)
+					if a then
+						if inputState == Enum.UserInputState.Begin then
+							pcall(a.down)
+						elseif a.up and (inputState == Enum.UserInputState.End or inputState == Enum.UserInputState.Cancel) then
+							pcall(a.up)
+						end
+						-- الزر مربوط بوظيفة من السكربت: نمنع وظيفته الافتراضية في روبلوكس (عشان ما يتنفذ مرتين)
+						return Enum.ContextActionResult.Sink
+					end
+				end
+			end
+			-- غير مربوط: روبلوكس تكمل تعالج الزر طبيعي (حركة، قفز، أدوات ...)
+			return Enum.ContextActionResult.Pass
+		end, false, Enum.ContextActionPriority.High.Value, table.unpack(keys))
+	end
+
+	-- نخفي أزرار اللمس لما تستخدم اليد، ونرجعها أول ما تلمس الشاشة
+	UserInputService.LastInputTypeChanged:Connect(function(t)
+		if string.sub(t.Name, 1, 7) == "Gamepad" then
+			if state.pad.Enabled and state.pad.HideUI and not padHidden then
+				padHidden = true
+				applyPadVisibility()
+			end
+		elseif t == Enum.UserInputType.Touch then
+			if padHidden then
+				padHidden = false
+				applyPadVisibility()
+			end
+		end
+	end)
+
+	UserInputService.GamepadDisconnected:Connect(function()
+		if padHidden then
+			padHidden = false
+			applyPadVisibility()
+		end
+	end)
+end
+
+-- ========== ثيم أسطوري: ألوان + RGB متحرك ==========
+do
+	local PRESETS = {
+		{ "Blue", Color3.fromRGB(0, 170, 255) },
+		{ "Cyan", Color3.fromRGB(0, 255, 230) },
+		{ "Green", Color3.fromRGB(60, 255, 120) },
+		{ "Gold", Color3.fromRGB(255, 200, 40) },
+		{ "Orange", Color3.fromRGB(255, 130, 30) },
+		{ "Red", Color3.fromRGB(255, 50, 70) },
+		{ "Pink", Color3.fromRGB(255, 80, 200) },
+		{ "Purple", Color3.fromRGB(160, 70, 255) },
+		{ "White", Color3.fromRGB(240, 240, 255) },
+	}
+
+	local function baseAccent()
+		if THEME.preset == "Custom" then return Color3.fromHSV(THEME.hue, 1, 1) end
+		for _, pr in ipairs(PRESETS) do
+			if pr[1] == THEME.preset then return pr[2] end
+		end
+		return PRESETS[1][2]
+	end
+
+	local RAINBOW = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
+		ColorSequenceKeypoint.new(1 / 6, Color3.fromHSV(1 / 6, 1, 1)),
+		ColorSequenceKeypoint.new(2 / 6, Color3.fromHSV(2 / 6, 1, 1)),
+		ColorSequenceKeypoint.new(3 / 6, Color3.fromHSV(3 / 6, 1, 1)),
+		ColorSequenceKeypoint.new(4 / 6, Color3.fromHSV(4 / 6, 1, 1)),
+		ColorSequenceKeypoint.new(5 / 6, Color3.fromHSV(5 / 6, 1, 1)),
+		ColorSequenceKeypoint.new(1, Color3.fromHSV(0, 1, 1)),
+	})
+
+	local themed = {}
+
+	-- تسلسل ألوان متنوع (3 ألوان متباعدة) انطلاقًا من hue
+	local function hueSeq(h)
+		return ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromHSV(h % 1, 1, 1)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromHSV((h + 0.17) % 1, 1, 1)),
+			ColorSequenceKeypoint.new(1, Color3.fromHSV((h + 0.34) % 1, 1, 1)),
+		})
+	end
+
+	local function styleObj(obj, t)
+		t.stroke.Thickness = THEME.thick
+		t.stroke.Enabled = THEME.glow and THEME.thick > 0 and not editMode
+		t.mode = nil
+		t.grad.Color = THEME.rgb and RAINBOW or ColorSequence.new(baseAccent())
+		if t.corner then t.corner.CornerRadius = UDim.new(0, THEME.radius) end
+		if t.isButton then
+			obj.BackgroundTransparency = THEME.opacity
+			obj.TextStrokeTransparency = THEME.neonText and 0.45 or 1
+			obj.TextStrokeColor3 = baseAccent()
+		end
+	end
+
+	function themeRegister(obj)
+		if themed[obj] then return end
+		local stroke = Instance.new("UIStroke")
+		stroke.Name = "ThemeStroke"
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Color = Color3.new(1, 1, 1) -- الألوان من UIGradient
+		stroke.Parent = obj
+		local grad = Instance.new("UIGradient")
+		grad.Parent = stroke
+		local t = { stroke = stroke, grad = grad, offset = math.random() }
+		if obj:IsA("TextButton") and obj ~= tabGeneral and obj ~= tabButtons and obj ~= tabShift
+			and obj ~= tabPad and obj ~= tabTheme then
+			t.isButton = true
+			if not obj:FindFirstChildOfClass("UICorner") then
+				local c = Instance.new("UICorner")
+				c.Name = "ThemeCorner"
+				c.Parent = obj
+				t.corner = c
+			end
+		end
+		themed[obj] = t
+		styleObj(obj, t)
+	end
+
+	function themeRefresh()
+		for obj, t in pairs(themed) do
+			if obj.Parent then styleObj(obj, t) else themed[obj] = nil end
+		end
+	end
+
+	-- الحركة (30 مرة بالثانية)
+	local acc = 0
+	RunService.RenderStepped:Connect(function(dt)
+		acc += dt
+		if acc < 1 / 30 then return end
+		acc = 0
+		local now = os.clock()
+		local rot = (now * THEME.speed * 360) % 360
+		local neon = THEME.rgb and Color3.fromHSV((now * THEME.speed) % 1, 1, 1) or baseAccent()
+		local pulse = THEME.rgb and (0.5 * math.sin(now * 3)) or 0
+		for obj, t in pairs(themed) do
+			if not obj.Parent then
+				themed[obj] = nil
+			else
+				t.stroke.Enabled = THEME.glow and THEME.thick > 0 and not editMode
+				local h = nil
+				if THEME.rgb then
+					local style = THEME.style
+					if style == "wave" then
+						-- موجة ألوان تتحرك عبر الشاشة (كل زر حسب مكانه)
+						local cam = Workspace.CurrentCamera
+						local vpw = cam and cam.ViewportSize.X or 1000
+						h = (obj.AbsolutePosition.X / vpw * 1.5 + now * THEME.speed) % 1
+					elseif style == "multi" then
+						-- كل زر له لون مختلف عن جاره
+						h = (t.offset + now * THEME.speed) % 1
+					elseif style == "sync" then
+						h = (now * THEME.speed) % 1
+					end
+					if h then
+						t.mode = style
+						t.grad.Color = hueSeq(h)
+					elseif t.mode ~= "rainbow" then
+						t.mode = "rainbow"
+						t.grad.Color = RAINBOW
+					end
+					t.grad.Rotation = rot
+					t.stroke.Thickness = math.max(0, THEME.thick + pulse)
+				end
+				if t.isButton and THEME.neonText then
+					obj.TextStrokeColor3 = h and Color3.fromHSV(h, 1, 1) or neon
+				end
+			end
+		end
+	end)
+
+	-- نسجّل واجهة السكربت الثابتة
+	themeRegister(gear)
+	themeRegister(doneBtn)
+	themeRegister(panel)
+
+	-- واجهة تبويب 🎨 مظهر
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = themeFrame
+
+	local order = 0
+	local function row(labelText, rightW)
+		order += 1
+		local r = Instance.new("Frame")
+		r.Size = UDim2.new(1, -8, 0, 38)
+		r.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+		r.BackgroundTransparency = 0.3
+		r.LayoutOrder = order
+		r.Parent = themeFrame
+		Instance.new("UICorner", r).CornerRadius = UDim.new(0, 6)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -(rightW + 20), 1, 0)
+		l.Position = UDim2.fromOffset(8, 0)
+		l.BackgroundTransparency = 1
+		l.Text = labelText
+		l.TextColor3 = Color3.new(1, 1, 1)
+		l.Font = Enum.Font.SourceSans
+		l.TextSize = 16
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
+		l.Parent = r
+		return r
+	end
+
+	local function smallButton(parent, text, x, w)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.Position = UDim2.new(1, x, 0.5, -14)
+		b.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+		b.Text = text
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.Font = Enum.Font.SourceSansBold
+		b.TextSize = 18
+		b.AutoButtonColor = false
+		b.Selectable = false
+		b.Parent = parent
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		return b
+	end
+
+	local function changed()
+		saveState()
+		themeRefresh()
+	end
+
+	local function toggle(labelText, key)
+		local b = smallButton(row(labelText, 90), "", -98, 90)
+		local function refresh()
+			b.Text = THEME[key] and "ON" or "OFF"
+			b.BackgroundColor3 = THEME[key] and Color3.fromRGB(40, 140, 70) or Color3.fromRGB(170, 50, 50)
+		end
+		refresh()
+		b.Activated:Connect(function()
+			THEME[key] = not THEME[key]
+			refresh()
+			changed()
+		end)
+	end
+
+	local function stepper(labelText, key, minV, maxV, step, onChange)
+		local r = row(labelText, 130)
+		local minus = smallButton(r, "-", -124, 28)
+		local plus = smallButton(r, "+", -36, 28)
+		local val = Instance.new("TextLabel")
+		val.Size = UDim2.fromOffset(52, 28)
+		val.Position = UDim2.new(1, -94, 0.5, -14)
+		val.BackgroundTransparency = 1
+		val.TextColor3 = Color3.new(1, 1, 1)
+		val.Font = Enum.Font.SourceSansBold
+		val.TextSize = 16
+		val.Parent = r
+		local function refresh() val.Text = tostring(THEME[key]) end
+		refresh()
+		local function change(d)
+			THEME[key] = math.floor(math.clamp(THEME[key] + d, minV, maxV) * 100 + 0.5) / 100
+			refresh()
+			if onChange then onChange() end
+			changed()
+		end
+		minus.Activated:Connect(function() change(-step) end)
+		plus.Activated:Connect(function() change(step) end)
+	end
+
+	toggle("RGB animated (rainbow)", "rgb")
+	stepper("RGB speed", "speed", 0.05, 2, 0.05)
+
+	-- نمط RGB (يتبدل بكل ضغطة)
+	do
+		local styles = { "rainbow", "wave", "multi", "sync" }
+		local names = {
+			rainbow = "Rainbow spin",
+			wave = "Color wave",
+			multi = "Each button different",
+			sync = "All in sync",
+		}
+		local r = row("RGB style", 170)
+		local b = smallButton(r, "", -178, 170)
+		local function refresh() b.Text = names[THEME.style] or tostring(THEME.style) end
+		refresh()
+		b.Activated:Connect(function()
+			local idx = table.find(styles, THEME.style) or 0
+			THEME.style = styles[(idx % #styles) + 1]
+			refresh()
+			changed()
+		end)
+	end
+
+	local themePaint
+
+	-- ألوان جاهزة
+	do
+		local r = row("Color", 0)
+		r.Size = UDim2.new(1, -8, 0, 70)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, -16, 0, 30)
+		holder.Position = UDim2.fromOffset(8, 32)
+		holder.BackgroundTransparency = 1
+		holder.Parent = r
+		local hl = Instance.new("UIListLayout")
+		hl.FillDirection = Enum.FillDirection.Horizontal
+		hl.Padding = UDim.new(0, 6)
+		hl.Parent = holder
+		local swatches = {}
+		local function paint()
+			for name, sw in pairs(swatches) do
+				local on = (THEME.preset == name)
+				sw.stroke.Thickness = on and 3 or 0
+			end
+		end
+		for _, pr in ipairs(PRESETS) do
+			local sw = Instance.new("TextButton")
+			sw.Size = UDim2.fromOffset(30, 30)
+			sw.BackgroundColor3 = pr[2]
+			sw.Text = ""
+			sw.AutoButtonColor = false
+			sw.Selectable = false
+			sw.Parent = holder
+			Instance.new("UICorner", sw).CornerRadius = UDim.new(0, 8)
+			local st = Instance.new("UIStroke")
+			st.Color = Color3.new(1, 1, 1)
+			st.Thickness = 0
+			st.Parent = sw
+			swatches[pr[1]] = { stroke = st }
+			sw.Activated:Connect(function()
+				THEME.preset = pr[1]
+				paint()
+				changed()
+			end)
+		end
+		paint()
+		themePaint = paint
+	end
+
+	stepper("Custom hue (0-1)", "hue", 0, 1, 0.05, function()
+		THEME.preset = "Custom"
+		if themePaint then themePaint() end
+	end)
+	toggle("Glow border", "glow")
+	stepper("Border thickness", "thick", 0, 6, 0.5)
+	toggle("Neon text", "neonText")
+	stepper("Button opacity (transparency)", "opacity", 0, 0.9, 0.05)
+	stepper("Corner radius", "radius", 0, 24, 2)
+
+	applyZ(themeFrame, themeFrame.ZIndex)
+end
+
+-- ========== تشغيل: إنشاء الأزرار المحفوظة ==========
+for _, spec in ipairs(catalog) do
+	if state.enabled[spec.id] then
+		spawnElement(spec.id)
+	end
+	refreshRow(spec.id)
+end
+
+-- منع تحديد الأزرار (Selection)
+pcall(function() GuiService.AutoSelectGuiEnabled = false end)
+
+if CONFIG.PC_MODE_AT_START and installSpoof() then
+	spoofOn = true
+end
+
+-- استعادة وضع PC الكامل من الحفظ
+if state.fullPC then
+	fullPCOn = true
+	installSpoof()
+	spoofOn = true
+	applyFullPC(true)
+	-- نحدّث زر الإعدادات لو اتعمل
+	task.defer(function()
+		if fullPCBtn and fullPCBtn.Parent then
+			fullPCBtn.Text = "PC Full ✓ (شغّال)"
+			fullPCBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 80)
+		end
+	end)
+end
+
+task.spawn(function()
+	task.wait(1.5)
+	if not state.cal and calibrateCursor() then
+		state.cal = { x = calOffset.X, y = calOffset.Y }
+		saveState()
+	end
+end)
