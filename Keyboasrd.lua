@@ -36,6 +36,10 @@ local CONFIG = {
 		ButtonR3 = "unstick",
 	},
 	SHOW_CURSOR = true,        -- نقطة تبين مكان المؤشر في التراك باد
+	CURSOR_DOT_SIZE = 28,      -- حجم نقطة المؤشر (بكسل)
+	CURSOR_AUTO_HIDE = true,   -- تختفي النقطة بعد ثانية من آخر كليك
+	CURSOR_HIDE_DELAY = 1,     -- ثواني قبل الاختفاء
+	CURSOR_LOCK = "auto",      -- "auto" = تظهر/تختفي تلقائي | "show" = دايماً ظاهرة | "hide" = دايماً مخفية
 	CAMERA_METHOD = "script",  -- "script" = تدوير بالسكربت | "mouse" = حركة ماوس وهمية
 	CAM_RAD_PER_PX = 0.0035,
 	CAMERA_ONLY_RCLICK = true, -- الكاميرا تتحرك فقط من زر RClick
@@ -206,7 +210,8 @@ local touchBlockActive = false   -- هل التجميد شغّال
 
 -- نظام اللمس المستقل (forward declarations)
 local TS = { cursor = nil, camera = nil, cursorLastPos = nil, cameraLastPos = nil }
-local tsStopCamera  -- معرّفة لاحقاً
+local tsStopCamera   -- معرّفة لاحقاً
+local enterCalibration -- معرّفة لاحقاً
 local editMode = false           -- وضع تعديل الأزرار
 local editKind = "move"         -- "move" = تحريك | "delete" = حذف
 local active = {}                -- id -> { obj, scale, stroke }
@@ -331,6 +336,22 @@ end
 
 local lastSent = nil
 local calOffset = Vector2.zero -- إزاحة المعايرة (تخلي المؤشر الحقيقي ينزل على النقطة)
+
+-- نقطة المؤشر: حالة الظهور والإخفاء التلقائي
+local cursorDotLastClick = 0
+local cursorDotVisible = false  -- مخفية في البداية، تظهر أول ما تكليك
+
+local function notifyCursorClick()
+	cursorDotLastClick = os.clock()
+	cursorDotVisible = true
+end
+
+local function updateCursorDotSize()
+	if cursorDot then
+		local sz = math.clamp(CONFIG.CURSOR_DOT_SIZE, 10, 60)
+		cursorDot.Size = UDim2.fromOffset(sz, sz)
+	end
+end
 if type(state.cal) == "table" and type(state.cal.x) == "number" and type(state.cal.y) == "number" then
 	calOffset = Vector2.new(state.cal.x, state.cal.y)
 end
@@ -346,6 +367,7 @@ local function sendClick(p, down)
 	passFlash()
 	local q = mp(p)
 	VirtualInputManager:SendMouseButtonEvent(q.X, q.Y, 0, down, game, 0)
+	if down then notifyCursorClick() end
 end
 
 -- معايرة تلقائية: نرسل المؤشر لنقطة معروفة ونقرأ وين وصل فعليًا، ونعوّض الفرق.
@@ -389,30 +411,67 @@ local function sendMoveThrottled(p)
 end
 
 -- نقطة المؤشر المرئية (تراك باد)
-local cursorDot = Instance.new("Frame")
+
+
+local cursorDot = Instance.new("TextButton")
 cursorDot.Name = "VirtualCursor"
-cursorDot.Size = UDim2.new(0, 14, 0, 14)
+cursorDot.Size = UDim2.fromOffset(CONFIG.CURSOR_DOT_SIZE, CONFIG.CURSOR_DOT_SIZE)
 cursorDot.AnchorPoint = Vector2.new(0.5, 0.5)
 cursorDot.BackgroundColor3 = Color3.new(1, 1, 1)
 cursorDot.ZIndex = 10
 cursorDot.Visible = false
+cursorDot.Text = ""
+cursorDot.AutoButtonColor = false
+cursorDot.Selectable = false
 cursorDot.Parent = gui
 Instance.new("UICorner", cursorDot).CornerRadius = UDim.new(1, 0)
 local dotStroke = Instance.new("UIStroke", cursorDot)
 dotStroke.Color = Color3.new(0, 0, 0)
 dotStroke.Thickness = 2
+-- نقطة صغيرة في المنتصف
+local dotCenter = Instance.new("Frame")
+dotCenter.Size = UDim2.fromOffset(6, 6)
+dotCenter.AnchorPoint = Vector2.new(0.5, 0.5)
+dotCenter.Position = UDim2.new(0.5, 0, 0.5, 0)
+dotCenter.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+dotCenter.BorderSizePixel = 0
+dotCenter.ZIndex = 11
+dotCenter.Parent = cursorDot
+Instance.new("UICorner", dotCenter).CornerRadius = UDim.new(1, 0)
+
+-- ضغطة على النقطة = فتح معايرة يدوية مباشرة
+cursorDot.Activated:Connect(function()
+	if editMode then return end
+	-- enterCalibration معرّفة لاحقاً، نستدعيها بـ task.defer عشان ما تكون nil
+	task.defer(function()
+		if enterCalibration then enterCalibration() end
+	end)
+end)
 
 RunService.RenderStepped:Connect(function()
-	local show = CONFIG.SHOW_CURSOR and not editMode and (touchMode == "pad" and not effectiveLock)
-	cursorDot.Visible = show
-	if show then
-		if effectiveLock then
-			-- مؤشر مقفول بالنص: نقطة التصويب في مركز الشاشة بالضبط
-			cursorDot.Position = UDim2.new(0.5, 0, 0.5, 0)
+	local lock = CONFIG.CURSOR_LOCK
+	local baseShow = not editMode and (touchMode == "pad" and not effectiveLock)
+
+	-- تحديث الظهور حسب وضع القفل
+	if lock == "show" then
+		cursorDotVisible = true
+	elseif lock == "hide" then
+		cursorDotVisible = false
+	elseif lock == "auto" then
+		-- الاختفاء التلقائي بعد الكليك
+		if CONFIG.CURSOR_AUTO_HIDE then
+			if os.clock() - cursorDotLastClick > CONFIG.CURSOR_HIDE_DELAY then
+				cursorDotVisible = false
+			end
 		else
-			local o = probe.AbsolutePosition
-			cursorDot.Position = UDim2.fromOffset(virtualCursor.X - o.X, virtualCursor.Y - o.Y)
+			cursorDotVisible = true
 		end
+	end
+
+	cursorDot.Visible = CONFIG.SHOW_CURSOR and baseShow and cursorDotVisible
+	if cursorDot.Visible then
+		local o = probe.AbsolutePosition
+		cursorDot.Position = UDim2.fromOffset(virtualCursor.X - o.X, virtualCursor.Y - o.Y)
 	end
 end)
 
@@ -1136,6 +1195,7 @@ local function buildMouseButton(label, size, button, plain)
 		gen += 1
 		local my = gen
 		if isDown then
+			notifyCursorClick() -- نظهر النقطة عند الضغط
 			-- ننقل المؤشر لمكان النقطة وننتظر إطار عشان الكليك ما يطلع في المكان القديم
 			sendMove(p)
 			RunService.Heartbeat:Wait()
@@ -2279,9 +2339,96 @@ do
 	toggle("Vibrate when ON", "Vibrate")
 	stepper("Vibration strength", "VibrationStrength", 0.1, 1, 0.1)
 	stepper("Vibration time (s)", "VibrationTime", 0.05, 1, 0.05)
-	stepper("Shoulder offset", "Offset", -5, 5, 0.25)
-	stepper("Aim offset", "AimOffset", 0, 3, 0.05)
-	stepper("Aim zoom (FOV x)", "AimZoom", 0.4, 1, 0.05)
+
+	-- سلايدرات المعايرة
+	local function slRow(labelText, key, minV, maxV, decimals)
+		order += 1
+		local r = Instance.new("Frame")
+		r.Size = UDim2.new(1, -8, 0, 56)
+		r.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+		r.BackgroundTransparency = 0.3
+		r.LayoutOrder = order
+		r.Parent = shiftFrame
+		Instance.new("UICorner", r).CornerRadius = UDim.new(0, 6)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -16, 0, 20)
+		lbl.Position = UDim2.fromOffset(8, 4)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.Font = Enum.Font.SourceSansBold
+		lbl.TextSize = 15
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = r
+
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, -50, 0, 8)
+		track.Position = UDim2.new(0, 8, 0, 34)
+		track.BackgroundColor3 = Color3.fromRGB(80, 80, 80)
+		track.BorderSizePixel = 0
+		track.Parent = r
+
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(20, 20)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.BackgroundColor3 = Color3.new(1, 1, 1)
+		knob.Parent = track
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		-- أزرار - و +
+		local minus = smallButton(r, "-", -38, 20)
+		minus.Position = UDim2.new(1, -44, 0, 28)
+		minus.Size = UDim2.fromOffset(18, 20)
+		local plus = smallButton(r, "+", -18, 20)
+		plus.Position = UDim2.new(1, -22, 0, 28)
+		plus.Size = UDim2.fromOffset(18, 20)
+
+		local mult = 10 ^ decimals
+		local function setValue(v)
+			v = math.floor(math.clamp(v, minV, maxV) * mult + 0.5) / mult
+			SL[key] = v
+			local a = (v - minV) / (maxV - minV)
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			lbl.Text = labelText .. ": " .. v
+			saveState()
+		end
+
+		local step = 1 / mult
+		minus.Activated:Connect(function() setValue(SL[key] - step) end)
+		plus.Activated:Connect(function() setValue(SL[key] + step) end)
+
+		local dragInput
+		local function updateFrom(input)
+			local a = math.clamp(
+				(input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+			setValue(minV + (maxV - minV) * a)
+		end
+		r.InputBegan:Connect(function(input)
+			if isPress(input) and not dragInput then
+				dragInput = input
+				updateFrom(input)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragInput and input == dragInput then updateFrom(input) end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input == dragInput then dragInput = nil end
+		end)
+
+		setValue(SL[key])
+	end
+
+	slRow("Shoulder offset", "Offset", -5, 5, 2)
+	slRow("Aim offset", "AimOffset", 0, 3, 2)
+	slRow("Aim zoom (FOV ×)", "AimZoom", 0.4, 1, 2)
 
 	local tr = row("Test vibration")
 	local testBtn = smallButton(tr, "Test", -98, 90)
@@ -2583,17 +2730,51 @@ local function createSlider(parent, label, minV, maxV, startV, yPos, decimals, o
 	setValue(startV)
 end
 
-createSlider(generalFrame, "FOV", 30, 120, state.fov, 0, 0, function(v)
+-- إعدادات نقطة المؤشر
+do
+	-- حجم النقطة
+	createSlider(generalFrame, "حجم النقطة", 10, 60,
+		tonumber(state.cursorSize) or CONFIG.CURSOR_DOT_SIZE, 0, 0, function(v)
+		CONFIG.CURSOR_DOT_SIZE = v
+		state.cursorSize = v
+		updateCursorDotSize()
+		saveState()
+	end)
+
+	-- زر وضع القفل
+	local lockModes = { "auto", "show", "hide" }
+	local lockLabels = { auto = "نقطة: تلقائي (تختفي بعد كليك)", show = "نقطة: دايماً ظاهرة", hide = "نقطة: دايماً مخفية" }
+	local lockBtn = panelButton(generalFrame, lockLabels[CONFIG.CURSOR_LOCK] or lockLabels.auto, 46)
+	lockBtn.TextSize = 15
+	lockBtn.Activated:Connect(function()
+		local idx = table.find(lockModes, CONFIG.CURSOR_LOCK) or 1
+		CONFIG.CURSOR_LOCK = lockModes[(idx % #lockModes) + 1]
+		lockBtn.Text = lockLabels[CONFIG.CURSOR_LOCK]
+		state.cursorLock = CONFIG.CURSOR_LOCK
+		if CONFIG.CURSOR_LOCK == "auto" then cursorDotVisible = true end
+		saveState()
+	end)
+
+	-- سلايدر وقت الاختفاء
+	createSlider(generalFrame, "تأخير الاختفاء (ثانية)", 0.3, 5,
+		tonumber(state.cursorHideDelay) or CONFIG.CURSOR_HIDE_DELAY, 92, 1, function(v)
+		CONFIG.CURSOR_HIDE_DELAY = v
+		state.cursorHideDelay = v
+		saveState()
+	end)
+end
+
+createSlider(generalFrame, "FOV", 30, 120, state.fov, 184, 0, function(v)
 	currentFOV = v
 	state.fov = v
 	saveState()
 end)
-createSlider(generalFrame, "Sensitivity", 0.1, 3, state.sens, 46, 1, function(v)
+createSlider(generalFrame, "Sensitivity", 0.1, 3, state.sens, 230, 1, function(v)
 	state.sens = v
 	applySens(v)
 	saveState()
 end)
-createSlider(generalFrame, "Size", 0.5, 2, state.scale, 92, 1, function(v)
+createSlider(generalFrame, "Size", 0.5, 2, state.scale, 276, 1, function(v)
 	state.scale = v
 	for id, e in pairs(active) do
 		local z = sizingOf(id)
@@ -2712,7 +2893,7 @@ local function exitCalibration(save)
 	gear.Visible = true
 end
 
-local function enterCalibration()
+enterCalibration = function()
 	if calActive then return end
 	calActive = true
 	calPrev = calOffset
@@ -3626,6 +3807,11 @@ pcall(function() GuiService.AutoSelectGuiEnabled = false end)
 if CONFIG.PC_MODE_AT_START and installSpoof() then
 	spoofOn = true
 end
+
+-- استعادة إعدادات نقطة المؤشر من الحفظ
+if state.cursorSize then CONFIG.CURSOR_DOT_SIZE = tonumber(state.cursorSize) or 28 end
+if state.cursorLock then CONFIG.CURSOR_LOCK = state.cursorLock end
+if state.cursorHideDelay then CONFIG.CURSOR_HIDE_DELAY = tonumber(state.cursorHideDelay) or 1 end
 
 -- استعادة وضع PC الكامل من الحفظ
 if state.fullPC then
