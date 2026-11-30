@@ -233,9 +233,11 @@ local function releaseAll()
 	end
 	-- نظّف نظام اللمس المستقل
 	if TS then
-		if TS.camera then tsStopCamera() end
+		if TS.camera and tsStopCamera then tsStopCamera() end
 		TS.cursor = nil
 		TS.cursorLastPos = nil
+		TS.camera = nil
+		TS.cameraLastPos = nil
 	end
 end
 
@@ -2744,8 +2746,18 @@ do
 	-- زر وضع القفل
 	local lockModes = { "auto", "show", "hide" }
 	local lockLabels = { auto = "نقطة: تلقائي (تختفي بعد كليك)", show = "نقطة: دايماً ظاهرة", hide = "نقطة: دايماً مخفية" }
-	local lockBtn = panelButton(generalFrame, lockLabels[CONFIG.CURSOR_LOCK] or lockLabels.auto, 46)
+	local lockBtn = Instance.new("TextButton")
+	lockBtn.Size = UDim2.new(1, 0, 0, 36)
+	lockBtn.Position = UDim2.new(0, 0, 0, 46)
+	lockBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+	lockBtn.Text = lockLabels[CONFIG.CURSOR_LOCK] or lockLabels.auto
+	lockBtn.TextColor3 = Color3.new(1, 1, 1)
+	lockBtn.Font = Enum.Font.SourceSansBold
 	lockBtn.TextSize = 15
+	lockBtn.AutoButtonColor = false
+	lockBtn.Selectable = false
+	lockBtn.Parent = generalFrame
+	Instance.new("UICorner", lockBtn).CornerRadius = UDim.new(0, 6)
 	lockBtn.Activated:Connect(function()
 		local idx = table.find(lockModes, CONFIG.CURSOR_LOCK) or 1
 		CONFIG.CURSOR_LOCK = lockModes[(idx % #lockModes) + 1]
