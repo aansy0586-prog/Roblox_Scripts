@@ -1,2 +1,1 @@
-# Roblox_Scripts
-For delta
+script pc on moblie ipad WORKS
