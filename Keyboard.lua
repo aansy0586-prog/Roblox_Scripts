@@ -36,6 +36,10 @@ local CONFIG = {
 		ButtonR3 = "unstick",
 	},
 	SHOW_CURSOR = true,        -- نقطة تبين مكان المؤشر في التراك باد
+	CURSOR_DOT_SIZE = 28,      -- حجم نقطة المؤشر (بكسل)
+	CURSOR_AUTO_HIDE = true,   -- تختفي النقطة بعد ثانية من آخر كليك
+	CURSOR_HIDE_DELAY = 1,     -- ثواني قبل الاختفاء
+	CURSOR_LOCK = "auto",      -- "auto" = تظهر/تختفي تلقائي | "show" = دايماً ظاهرة | "hide" = دايماً مخفية
 	CAMERA_METHOD = "script",  -- "script" = تدوير بالسكربت | "mouse" = حركة ماوس وهمية
 	CAM_RAD_PER_PX = 0.0035,
 	CAMERA_ONLY_RCLICK = true, -- الكاميرا تتحرك فقط من زر RClick
@@ -203,6 +207,11 @@ local touchMode = "tap"          -- "tap" = لمس مباشر | "pad" = تراك
 local touchFrozen = false        -- تجميد التراك باد مؤقتاً
 local touchBlockCount = 1        -- عدد اللمسات المحجوبة
 local touchBlockActive = false   -- هل التجميد شغّال
+
+-- نظام اللمس المستقل (forward declarations)
+local TS = { cursor = nil, camera = nil, cursorLastPos = nil, cameraLastPos = nil }
+local tsStopCamera   -- معرّفة لاحقاً
+local enterCalibration -- معرّفة لاحقاً
 local editMode = false           -- وضع تعديل الأزرار
 local editKind = "move"         -- "move" = تحريك | "delete" = حذف
 local active = {}                -- id -> { obj, scale, stroke }
@@ -221,6 +230,14 @@ end
 local function releaseAll()
 	for btn in pairs(held) do
 		releaseBtn(btn)
+	end
+	-- نظّف نظام اللمس المستقل
+	if TS then
+		if TS.camera and tsStopCamera then tsStopCamera() end
+		TS.cursor = nil
+		TS.cursorLastPos = nil
+		TS.camera = nil
+		TS.cameraLastPos = nil
 	end
 end
 
@@ -321,6 +338,23 @@ end
 
 local lastSent = nil
 local calOffset = Vector2.zero -- إزاحة المعايرة (تخلي المؤشر الحقيقي ينزل على النقطة)
+
+-- نقطة المؤشر: حالة الظهور والإخفاء التلقائي
+local cursorDotLastClick = 0
+local cursorDotVisible = false  -- مخفية في البداية، تظهر أول ما تكليك
+local mouseHeldCount = 0        -- عدد أزرار الماوس الممسوكة حالياً (LClick/RClick/...)
+
+local function notifyCursorClick()
+	cursorDotLastClick = os.clock()
+	cursorDotVisible = true
+end
+
+local function updateCursorDotSize()
+	if cursorDot then
+		local sz = math.clamp(CONFIG.CURSOR_DOT_SIZE, 10, 60)
+		cursorDot.Size = UDim2.fromOffset(sz, sz)
+	end
+end
 if type(state.cal) == "table" and type(state.cal.x) == "number" and type(state.cal.y) == "number" then
 	calOffset = Vector2.new(state.cal.x, state.cal.y)
 end
@@ -336,6 +370,7 @@ local function sendClick(p, down)
 	passFlash()
 	local q = mp(p)
 	VirtualInputManager:SendMouseButtonEvent(q.X, q.Y, 0, down, game, 0)
+	if down then notifyCursorClick() end
 end
 
 -- معايرة تلقائية: نرسل المؤشر لنقطة معروفة ونقرأ وين وصل فعليًا، ونعوّض الفرق.
@@ -379,30 +414,70 @@ local function sendMoveThrottled(p)
 end
 
 -- نقطة المؤشر المرئية (تراك باد)
-local cursorDot = Instance.new("Frame")
+
+
+local cursorDot = Instance.new("TextButton")
 cursorDot.Name = "VirtualCursor"
-cursorDot.Size = UDim2.new(0, 14, 0, 14)
+cursorDot.Size = UDim2.fromOffset(CONFIG.CURSOR_DOT_SIZE, CONFIG.CURSOR_DOT_SIZE)
 cursorDot.AnchorPoint = Vector2.new(0.5, 0.5)
 cursorDot.BackgroundColor3 = Color3.new(1, 1, 1)
 cursorDot.ZIndex = 10
 cursorDot.Visible = false
+cursorDot.Text = ""
+cursorDot.AutoButtonColor = false
+cursorDot.Selectable = false
 cursorDot.Parent = gui
 Instance.new("UICorner", cursorDot).CornerRadius = UDim.new(1, 0)
 local dotStroke = Instance.new("UIStroke", cursorDot)
 dotStroke.Color = Color3.new(0, 0, 0)
 dotStroke.Thickness = 2
+-- نقطة صغيرة في المنتصف
+local dotCenter = Instance.new("Frame")
+dotCenter.Size = UDim2.fromOffset(6, 6)
+dotCenter.AnchorPoint = Vector2.new(0.5, 0.5)
+dotCenter.Position = UDim2.new(0.5, 0, 0.5, 0)
+dotCenter.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+dotCenter.BorderSizePixel = 0
+dotCenter.ZIndex = 11
+dotCenter.Parent = cursorDot
+Instance.new("UICorner", dotCenter).CornerRadius = UDim.new(1, 0)
+
+-- ضغطة على النقطة = فتح معايرة يدوية مباشرة
+cursorDot.Activated:Connect(function()
+	if editMode then return end
+	-- enterCalibration معرّفة لاحقاً، نستدعيها بـ task.defer عشان ما تكون nil
+	task.defer(function()
+		if enterCalibration then enterCalibration() end
+	end)
+end)
 
 RunService.RenderStepped:Connect(function()
-	local show = CONFIG.SHOW_CURSOR and not editMode and (touchMode == "pad" and not effectiveLock)
-	cursorDot.Visible = show
-	if show then
-		if effectiveLock then
-			-- مؤشر مقفول بالنص: نقطة التصويب في مركز الشاشة بالضبط
-			cursorDot.Position = UDim2.new(0.5, 0, 0.5, 0)
+	local lock = CONFIG.CURSOR_LOCK
+	local baseShow = not editMode and (touchMode == "pad" and not effectiveLock)
+
+	-- تحديث الظهور حسب وضع القفل
+	if lock == "show" then
+		cursorDotVisible = true
+	elseif lock == "hide" then
+		cursorDotVisible = false
+	elseif lock == "auto" then
+		if mouseHeldCount > 0 then
+			-- زر ماوس ممسوك حالياً: النقطة تبقى ظاهرة ولا تبدأ عدّ الاختفاء
+			cursorDotVisible = true
+			cursorDotLastClick = os.clock()
+		elseif CONFIG.CURSOR_AUTO_HIDE then
+			if os.clock() - cursorDotLastClick > CONFIG.CURSOR_HIDE_DELAY then
+				cursorDotVisible = false
+			end
 		else
-			local o = probe.AbsolutePosition
-			cursorDot.Position = UDim2.fromOffset(virtualCursor.X - o.X, virtualCursor.Y - o.Y)
+			cursorDotVisible = true
 		end
+	end
+
+	cursorDot.Visible = CONFIG.SHOW_CURSOR and baseShow and cursorDotVisible
+	if cursorDot.Visible then
+		local o = probe.AbsolutePosition
+		cursorDot.Position = UDim2.fromOffset(virtualCursor.X - o.X, virtualCursor.Y - o.Y)
 	end
 end)
 
@@ -424,8 +499,9 @@ local function blockedAt(p)
 end
 
 -- لو المؤشر صار داخل زر (مثلًا بعد نقل زر عليه) نرجعه لمكان فاضي
+-- نوقفه طول ما زر ماوس ممسوك عشان ما يغيّر virtualCursor أثناء الضغطة (يسبب اختلاف موقع الرفع عن النزول)
 RunService.Heartbeat:Connect(function()
-	if touchMode == "pad" and not effectiveLock and not editMode and blockedAt(virtualCursor) then
+	if touchMode == "pad" and not effectiveLock and not editMode and mouseHeldCount == 0 and blockedAt(virtualCursor) then
 		local cam = Workspace.CurrentCamera
 		if cam then
 			local vp = cam.ViewportSize
@@ -443,14 +519,25 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
--- إصبع ثاني على التراك باد يحرك الكاميرا (RClick وهمي)
-local camTouchInput = nil
-local camTouchLastPos = nil
+-- ========== نظام اللمس المستقل ==========
+-- كل إصبع يتتبع بشكل مستقل، مقسّم لثلاث أدوار:
+--   CURSOR  = إصبع أول في منطقة فاضية → يحرك الماوس الوهمي
+--   CAMERA  = إصبع ثاني في منطقة فاضية → يحرك الكاميرا (RClick وهمي)
+--   IGNORED = إصبع فوق زر أو جويستك أو مجمّد → يتجاهله النظام
 
-local function startCamTouch(input)
-	camTouchInput = input
-	camTouchLastPos = Vector2.new(input.Position.X, input.Position.Y)
-	-- نضغط RClick وهمي عشان الألعاب تعرف إن الكاميرا شغالة
+local function tsInset()
+	return GuiService:GetGuiInset()
+end
+
+local function tsScreenPos(input)
+	local inset = tsInset()
+	return Vector2.new(input.Position.X + inset.X, input.Position.Y + inset.Y)
+end
+
+-- بدء إصبع الكاميرا (RClick وهمي)
+local function tsStartCamera(input)
+	TS.camera = input
+	TS.cameraLastPos = Vector2.new(input.Position.X, input.Position.Y)
 	rightHeld = true
 	pendingDelta = Vector2.zero
 	passFlash()
@@ -460,10 +547,11 @@ local function startCamTouch(input)
 	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
 end
 
-local function stopCamTouch()
-	if not camTouchInput then return end
-	camTouchInput = nil
-	camTouchLastPos = nil
+-- إيقاف إصبع الكاميرا
+tsStopCamera = function()
+	if not TS.camera then return end
+	TS.camera = nil
+	TS.cameraLastPos = nil
 	rightHeld = false
 	passFlash()
 	local q = mp(virtualCursor)
@@ -474,160 +562,154 @@ local function stopCamTouch()
 	end
 end
 
-UserInputService.InputChanged:Connect(function(input)
-	if camTouchInput and input == camTouchInput and camTouchLastPos then
-		local pos = Vector2.new(input.Position.X, input.Position.Y)
-		pendingDelta += (pos - camTouchLastPos) * CONFIG.CAMERA_SPEED * camSens()
-		camTouchLastPos = pos
+-- بدء إصبع الماوس
+local function tsStartCursor(input)
+	TS.cursor = input
+	TS.cursorLastPos = Vector2.new(input.Position.X, input.Position.Y)
+end
+
+-- إيقاف إصبع الماوس
+local function tsStopCursor(input, doClick)
+	if TS.cursor ~= input then return end
+	TS.cursor = nil
+	TS.cursorLastPos = nil
+	-- لمسة سريعة بدون حركة = كليك
+	if doClick then
+		local p = virtualCursor
+		task.spawn(function()
+			sendMove(p)
+			sendClick(p, true)
+			task.wait(0.03)
+			sendClick(p, false)
+		end)
 	end
-end)
+end
 
-UserInputService.TouchEnded:Connect(function(input)
-	if camTouchInput and input == camTouchInput then
-		stopCamTouch()
-	end
-end)
+local function tsHandleMove(input)
+	local pos = Vector2.new(input.Position.X, input.Position.Y)
 
-touchLayer.InputBegan:Connect(function(input)
-	if editMode or not isPress(input) then return end
-	-- اللمس مجمّد: نتجاهل لمسات بعدد touchBlockCount
-	if touchFrozen then
-		local activeCount = 0
-		for _, h in pairs(held) do
-			if h then activeCount += 1 end
-		end
-		if activeCount < touchBlockCount then return end
-	end
-
-	local inset = GuiService:GetGuiInset()
-	local startPos = Vector2.new(input.Position.X, input.Position.Y)
-	local startV = startPos + inset
-
-	-- ما نبدأ لمسة لو الإصبع واقع فوق أي زر أو الجويستك أو الـ DPad
-	if blockedAt(startV) then return end
-
-	-- إصبع ثاني على التراك باد = يحرك الكاميرا (RClick وهمي)
-	if held[touchLayer] and not camTouchInput then
-		startCamTouch(input)
+	-- إصبع الكاميرا
+	if TS.camera and input == TS.camera and TS.cameraLastPos then
+		local delta = pos - TS.cameraLastPos
+		TS.cameraLastPos = pos
+		pendingDelta += delta * CONFIG.CAMERA_SPEED * camSens()
 		return
 	end
 
-	-- إصبع ثالث أو أكثر: نتجاهله
-	if held[touchLayer] or camTouchInput then return end
+	-- إصبع الماوس
+	if TS.cursor and input == TS.cursor and TS.cursorLastPos then
+		local delta = pos - TS.cursorLastPos
+		TS.cursorLastPos = pos
 
-	-- حدود المنطقة المسموحة للتراك باد (اختياري)
+		if effectiveLock then
+			if not TS.camera and not camNeedsRClick() then
+				pendingDelta += delta * CONFIG.CAMERA_SPEED * camSens()
+			end
+		elseif touchMode == "pad" then
+			local vp = Workspace.CurrentCamera.ViewportSize
+			local nx = math.clamp(virtualCursor.X + delta.X * CONFIG.PAD_SPEED, 0, vp.X)
+			local ny = math.clamp(virtualCursor.Y + delta.Y * CONFIG.PAD_SPEED, 0, vp.Y)
+			if not blockedAt(Vector2.new(nx, ny)) then
+				virtualCursor = Vector2.new(nx, ny)
+			elseif not blockedAt(Vector2.new(nx, virtualCursor.Y)) then
+				virtualCursor = Vector2.new(nx, virtualCursor.Y)
+			elseif not blockedAt(Vector2.new(virtualCursor.X, ny)) then
+				virtualCursor = Vector2.new(virtualCursor.X, ny)
+			end
+			sendMoveThrottled(virtualCursor)
+		else
+			local sp = tsScreenPos(input)
+			virtualCursor = sp
+			sendMoveThrottled(sp)
+		end
+	end
+end
+
+-- touchLayer يستقبل كل لمسات الشاشة الفاضية
+touchLayer.InputBegan:Connect(function(input)
+	if editMode or not isPress(input) then return end
+	if touchFrozen then return end
+
+	local sp = tsScreenPos(input)
+	if blockedAt(sp) then return end
+
 	local z = CONFIG.TOUCH_ZONE
 	if z then
 		local cam = Workspace.CurrentCamera
 		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
-		if startV.X < vp.X * z[1] or startV.Y < vp.Y * z[2]
-			or startV.X > vp.X * z[3] or startV.Y > vp.Y * z[4] then
+		if sp.X < vp.X * z[1] or sp.Y < vp.Y * z[2]
+			or sp.X > vp.X * z[3] or sp.Y > vp.Y * z[4] then
 			return
 		end
 	end
 
-	local startT = os.clock()
-	local lastPos = startPos
-	local moved = 0
-	local isDown = false
-	local cancelled = false
-	local lastVirtual = startV
-	-- أثناء تحريك الكاميرا (RClick أو منظور أول) نستخدم حركة نسبية دائمًا
-	local mode = (rightHeld or effectiveLock) and "pad" or touchMode
-
-	local function update()
-		local pos = Vector2.new(input.Position.X, input.Position.Y)
-		if mode == "tap" then
-			if rightHeld then return end
-			lastVirtual = pos + inset
-			virtualCursor = lastVirtual
-			sendMoveThrottled(lastVirtual)
+	-- أول إصبع = ماوس
+	if not TS.cursor then
+		tsStartCursor(input)
+		if touchMode == "tap" and not rightHeld and not effectiveLock then
+			virtualCursor = sp
+			sendMove(sp)
+			local startT = os.clock()
+			local startPos = Vector2.new(input.Position.X, input.Position.Y)
+			held[touchLayer] = {
+				input = input,
+				release = function()
+					local moved = (Vector2.new(input.Position.X, input.Position.Y) - startPos).Magnitude
+					if os.clock() - startT < 0.25 and moved < 12 then
+						local p = virtualCursor
+						task.spawn(function()
+							sendClick(p, true)
+							task.wait(0.03)
+							sendClick(p, false)
+						end)
+					end
+					TS.cursor = nil
+					TS.cursorLastPos = nil
+				end,
+			}
 		else
-			local delta = pos - lastPos
-			lastPos = pos
-			moved += delta.Magnitude
-			if rightHeld then
-				-- RClick مضغوط: تحريك الكاميرا
-				pendingDelta += delta * CONFIG.CAMERA_SPEED * camSens()
-			elseif effectiveLock then
-				-- المؤشر مقفول: الكاميرا ما تتحرك إلا من RClick
-				if (lockOn or aimOn or not CONFIG.CAMERA_ONLY_RCLICK) and not camNeedsRClick() then
-					pendingDelta += delta * CONFIG.CAMERA_SPEED * camSens()
-				end
-			else
-				local vp = Workspace.CurrentCamera.ViewportSize
-				local nx = math.clamp(virtualCursor.X + delta.X * CONFIG.PAD_SPEED, 0, vp.X)
-				local ny = math.clamp(virtualCursor.Y + delta.Y * CONFIG.PAD_SPEED, 0, vp.Y)
-				-- لو الإصبع اتحرك لمنطقة زر نوقف المؤشر مع محاولة الانزلاق
-				if not blockedAt(Vector2.new(nx, ny)) then
-					virtualCursor = Vector2.new(nx, ny)
-				elseif not blockedAt(Vector2.new(nx, virtualCursor.Y)) then
-					virtualCursor = Vector2.new(nx, virtualCursor.Y)
-				elseif not blockedAt(Vector2.new(virtualCursor.X, ny)) then
-					virtualCursor = Vector2.new(virtualCursor.X, ny)
-				end
-				sendMoveThrottled(virtualCursor)
-			end
+			held[touchLayer] = {
+				input = input,
+				release = function()
+					-- تراك باد: لمسة سريعة = كليك
+					if touchMode == "pad" and not effectiveLock and not rightHeld then
+						local p = virtualCursor
+						task.spawn(function()
+							sendClick(p, true)
+							task.wait(0.03)
+							sendClick(p, false)
+						end)
+					end
+					TS.cursor = nil
+					TS.cursorLastPos = nil
+				end,
+			}
 		end
+		return
 	end
 
-	local function release()
-		cancelled = true
-		if mode == "tap" then
-			if isDown then
-				isDown = false
-				sendMove(lastVirtual)
-				sendClick(lastVirtual, false)
-			end
-		else
-			-- لمسة سريعة بدون حركة = كليك في مكان المؤشر
-			if os.clock() - startT < 0.25 and moved < 12 and not rightHeld then
-				local p = virtualCursor
-				task.spawn(function()
-					sendMove(p)
-					sendClick(p, true)
-					task.wait(0.03)
-					sendClick(p, false)
-				end)
-			end
-		end
+	-- ثاني إصبع = كاميرا
+	if not TS.camera then
+		tsStartCamera(input)
+		return
 	end
-
-	held[touchLayer] = { input = input, release = release, update = update }
-
-	if mode == "tap" then
-		-- ننقل المؤشر أولًا وننتظر إطار عشان الكليك ما يطلع في المكان القديم
-		virtualCursor = startV
-		lastVirtual = startV
-		sendMove(startV)
-		task.spawn(function()
-			RunService.Heartbeat:Wait()
-			if cancelled then
-				sendClick(lastVirtual, true)
-				task.wait(0.03)
-				sendClick(lastVirtual, false)
-			else
-				sendClick(lastVirtual, true)
-				isDown = true
-			end
-		end)
-	end
+	-- ثالث فأكثر: تجاهل
 end)
 
 touchLayer.InputEnded:Connect(function(input)
+	if input == TS.camera then
+		tsStopCamera()
+		return
+	end
 	local h = held[touchLayer]
 	if h and h.input == input then
 		releaseBtn(touchLayer)
-		-- بعد رفع الإصبع مباشرة، أي إصبع جديد على الشاشة يقدر يتحكم بالتراك باد
 		held[touchLayer] = nil
 	end
 end)
 
 UserInputService.InputChanged:Connect(function(input)
-	local ht = held[touchLayer]
-	if ht and input == ht.input then
-		ht.update()
-	end
+	tsHandleMove(input)
 end)
 
 -- ========== قفل الماوس + منظور أول + تدوير الكاميرا ==========
@@ -661,9 +743,21 @@ RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- نتأكد إن المؤشر الفعلي وصل لمكان النقطة (آخر تحريك كان ينتهي بدون إرسال)
-	if not want and not rightHeld and not editMode and lastSent ~= nil and lastSent ~= virtualCursor then
-		sendMove(virtualCursor)
+	-- نظام "الصيد والتصحيح": أي لمسة ثانية (جويستك، أزرار) ممكن تخلّي روبلوكس
+	-- يسجّل مكانها كـ "مكان الماوس" الحقيقي. نراقب كل فريم ونصحح فوراً.
+	-- نوقفه طول ما زر ماوس ممسوك عشان ما يتعارض مع موقع الضغطة الثابت
+	if not want and not rightHeld and not editMode and not TS.cursor and not TS.camera and mouseHeldCount == 0 then
+		local expected = mp(virtualCursor)
+		local ok, real = pcall(function() return UserInputService:GetMouseLocation() end)
+		if ok and real then
+			local diff = (real - expected).Magnitude
+			if diff > 3 then
+				-- صدنا تلاعب (غالباً من جويستك أو زر): نرجّع الماوس فوراً
+				sendMove(virtualCursor)
+			end
+		elseif lastSent ~= nil and lastSent ~= virtualCursor then
+			sendMove(virtualCursor)
+		end
 	end
 
 	-- حركة الكاميرا المجمّعة (مرة وحدة كل إطار)
@@ -1094,8 +1188,27 @@ local function buildMouseButton(label, size, button, plain)
 		VirtualInputManager:SendMouseButtonEvent(q.X, q.Y, button, down, game, 0)
 	end
 
+	-- نثبّت موقع الضغطة لحظة النزول، ونستخدم نفس الموقع وقت الرفع
+	-- حتى لو virtualCursor تحرك بينهم (مثلاً بسبب حارس "المؤشر العالق" أو الجويستك)
+	local heldPos = nil
+
 	local function send(isDown)
-		local p = virtualCursor
+		local p
+		if isDown then
+			p = virtualCursor
+			heldPos = p -- نثبّت الموقع لهذه الضغطة
+		else
+			p = heldPos or virtualCursor -- نستخدم نفس موقع الضغطة، مو الموقع الحالي
+		end
+
+		-- نتتبع عدد أزرار الماوس الممسوكة عشان النقطة ما تختفي طول ما إصبعك عليها
+		if isDown then
+			mouseHeldCount += 1
+			notifyCursorClick()
+		else
+			mouseHeldCount = math.max(mouseHeldCount - 1, 0)
+			notifyCursorClick() -- نجدد العداد عشان تبقى ظاهرة ثانية وحدة بعد الرفع ثم تختفي
+		end
 
 		if isCam then
 			-- RClick: المؤشر يثبت مكانه طول ما الزر مضغوط (الكاميرا بس تتحرك)
@@ -1419,7 +1532,9 @@ local function buildTouchFreeze(size)
 		blockedNow = 0
 		if touchBlockActive then
 			if held[touchLayer] then releaseBtn(touchLayer) end
-			if camTouchInput then stopCamTouch() end
+			if TS.camera then tsStopCamera() end
+			TS.cursor = nil
+			TS.cursorLastPos = nil
 		end
 		refreshUI()
 	end)
@@ -2261,9 +2376,96 @@ do
 	toggle("Vibrate when ON", "Vibrate")
 	stepper("Vibration strength", "VibrationStrength", 0.1, 1, 0.1)
 	stepper("Vibration time (s)", "VibrationTime", 0.05, 1, 0.05)
-	stepper("Shoulder offset", "Offset", -5, 5, 0.25)
-	stepper("Aim offset", "AimOffset", 0, 3, 0.05)
-	stepper("Aim zoom (FOV x)", "AimZoom", 0.4, 1, 0.05)
+
+	-- سلايدرات المعايرة
+	local function slRow(labelText, key, minV, maxV, decimals)
+		order += 1
+		local r = Instance.new("Frame")
+		r.Size = UDim2.new(1, -8, 0, 56)
+		r.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+		r.BackgroundTransparency = 0.3
+		r.LayoutOrder = order
+		r.Parent = shiftFrame
+		Instance.new("UICorner", r).CornerRadius = UDim.new(0, 6)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -16, 0, 20)
+		lbl.Position = UDim2.fromOffset(8, 4)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.Font = Enum.Font.SourceSansBold
+		lbl.TextSize = 15
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = r
+
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, -50, 0, 8)
+		track.Position = UDim2.new(0, 8, 0, 34)
+		track.BackgroundColor3 = Color3.fromRGB(80, 80, 80)
+		track.BorderSizePixel = 0
+		track.Parent = r
+
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(20, 20)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.BackgroundColor3 = Color3.new(1, 1, 1)
+		knob.Parent = track
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		-- أزرار - و +
+		local minus = smallButton(r, "-", -38, 20)
+		minus.Position = UDim2.new(1, -44, 0, 28)
+		minus.Size = UDim2.fromOffset(18, 20)
+		local plus = smallButton(r, "+", -18, 20)
+		plus.Position = UDim2.new(1, -22, 0, 28)
+		plus.Size = UDim2.fromOffset(18, 20)
+
+		local mult = 10 ^ decimals
+		local function setValue(v)
+			v = math.floor(math.clamp(v, minV, maxV) * mult + 0.5) / mult
+			SL[key] = v
+			local a = (v - minV) / (maxV - minV)
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			lbl.Text = labelText .. ": " .. v
+			saveState()
+		end
+
+		local step = 1 / mult
+		minus.Activated:Connect(function() setValue(SL[key] - step) end)
+		plus.Activated:Connect(function() setValue(SL[key] + step) end)
+
+		local dragInput
+		local function updateFrom(input)
+			local a = math.clamp(
+				(input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+			setValue(minV + (maxV - minV) * a)
+		end
+		r.InputBegan:Connect(function(input)
+			if isPress(input) and not dragInput then
+				dragInput = input
+				updateFrom(input)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragInput and input == dragInput then updateFrom(input) end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input == dragInput then dragInput = nil end
+		end)
+
+		setValue(SL[key])
+	end
+
+	slRow("Shoulder offset", "Offset", -5, 5, 2)
+	slRow("Aim offset", "AimOffset", 0, 3, 2)
+	slRow("Aim zoom (FOV ×)", "AimZoom", 0.4, 1, 2)
 
 	local tr = row("Test vibration")
 	local testBtn = smallButton(tr, "Test", -98, 90)
@@ -2565,17 +2767,61 @@ local function createSlider(parent, label, minV, maxV, startV, yPos, decimals, o
 	setValue(startV)
 end
 
-createSlider(generalFrame, "FOV", 30, 120, state.fov, 0, 0, function(v)
+-- إعدادات نقطة المؤشر
+do
+	-- حجم النقطة
+	createSlider(generalFrame, "حجم النقطة", 10, 60,
+		tonumber(state.cursorSize) or CONFIG.CURSOR_DOT_SIZE, 0, 0, function(v)
+		CONFIG.CURSOR_DOT_SIZE = v
+		state.cursorSize = v
+		updateCursorDotSize()
+		saveState()
+	end)
+
+	-- زر وضع القفل
+	local lockModes = { "auto", "show", "hide" }
+	local lockLabels = { auto = "نقطة: تلقائي (تختفي بعد كليك)", show = "نقطة: دايماً ظاهرة", hide = "نقطة: دايماً مخفية" }
+	local lockBtn = Instance.new("TextButton")
+	lockBtn.Size = UDim2.new(1, 0, 0, 36)
+	lockBtn.Position = UDim2.new(0, 0, 0, 46)
+	lockBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+	lockBtn.Text = lockLabels[CONFIG.CURSOR_LOCK] or lockLabels.auto
+	lockBtn.TextColor3 = Color3.new(1, 1, 1)
+	lockBtn.Font = Enum.Font.SourceSansBold
+	lockBtn.TextSize = 15
+	lockBtn.AutoButtonColor = false
+	lockBtn.Selectable = false
+	lockBtn.Parent = generalFrame
+	Instance.new("UICorner", lockBtn).CornerRadius = UDim.new(0, 6)
+	lockBtn.Activated:Connect(function()
+		local idx = table.find(lockModes, CONFIG.CURSOR_LOCK) or 1
+		CONFIG.CURSOR_LOCK = lockModes[(idx % #lockModes) + 1]
+		lockBtn.Text = lockLabels[CONFIG.CURSOR_LOCK]
+		state.cursorLock = CONFIG.CURSOR_LOCK
+		if CONFIG.CURSOR_LOCK == "auto" then cursorDotVisible = true end
+		saveState()
+	end)
+
+	-- سلايدر وقت الاختفاء
+	createSlider(generalFrame, "تأخير الاختفاء (ثانية)", 0.3, 5,
+		tonumber(state.cursorHideDelay) or CONFIG.CURSOR_HIDE_DELAY, 92, 1, function(v)
+		CONFIG.CURSOR_HIDE_DELAY = v
+		state.cursorHideDelay = v
+		saveState()
+	end)
+end
+
+createSlider(generalFrame, "FOV", 30, 120, state.fov, 184, 0, function(v)
 	currentFOV = v
 	state.fov = v
 	saveState()
 end)
-createSlider(generalFrame, "Sensitivity", 0.1, 3, state.sens, 46, 1, function(v)
+createSlider(generalFrame, "Sensitivity", 0.1, 3, state.sens, 230, 1, function(v)
 	state.sens = v
 	applySens(v)
 	saveState()
 end)
-createSlider(generalFrame, "Size", 0.5, 2, state.scale, 92, 1, function(v)
+createSlider(generalFrame, "Size", 0.5, 2, state.scale, 276, 1, function(v)
 	state.scale = v
 	for id, e in pairs(active) do
 		local z = sizingOf(id)
@@ -2694,7 +2940,7 @@ local function exitCalibration(save)
 	gear.Visible = true
 end
 
-local function enterCalibration()
+enterCalibration = function()
 	if calActive then return end
 	calActive = true
 	calPrev = calOffset
@@ -3608,6 +3854,11 @@ pcall(function() GuiService.AutoSelectGuiEnabled = false end)
 if CONFIG.PC_MODE_AT_START and installSpoof() then
 	spoofOn = true
 end
+
+-- استعادة إعدادات نقطة المؤشر من الحفظ
+if state.cursorSize then CONFIG.CURSOR_DOT_SIZE = tonumber(state.cursorSize) or 28 end
+if state.cursorLock then CONFIG.CURSOR_LOCK = state.cursorLock end
+if state.cursorHideDelay then CONFIG.CURSOR_HIDE_DELAY = tonumber(state.cursorHideDelay) or 1 end
 
 -- استعادة وضع PC الكامل من الحفظ
 if state.fullPC then
