@@ -204,9 +204,9 @@ end
 local pendingDelta = Vector2.zero
 local camYaw, camPitch = 0, 0
 local touchMode = "tap"          -- "tap" = لمس مباشر | "pad" = تراك باد
-local touchFrozen = false        -- تجميد التراك باد مؤقتاً
-local touchBlockCount = 1        -- عدد اللمسات المحجوبة
-local touchBlockActive = false   -- هل التجميد شغّال
+
+-- حالة تجميد اللمس (مجمّعة بجدول واحد بدل ثلاث متغيرات لتوفير عدّاد المتغيرات)
+local TB = { frozen = false, count = 1, active = false }
 
 -- نظام اللمس المستقل (forward declarations)
 local TS = { cursor = nil, camera = nil, cursorLastPos = nil, cameraLastPos = nil }
@@ -340,13 +340,12 @@ local lastSent = nil
 local calOffset = Vector2.zero -- إزاحة المعايرة (تخلي المؤشر الحقيقي ينزل على النقطة)
 
 -- نقطة المؤشر: حالة الظهور والإخفاء التلقائي
-local cursorDotLastClick = 0
-local cursorDotVisible = false  -- مخفية في البداية، تظهر أول ما تكليك
-local mouseHeldCount = 0        -- عدد أزرار الماوس الممسوكة حالياً (LClick/RClick/...)
+-- حالة نقطة المؤشر (مجمّعة بجدول واحد بدل ثلاث متغيرات لتوفير عدّاد المتغيرات)
+local CD = { lastClick = 0, visible = false, heldCount = 0 }
 
 local function notifyCursorClick()
-	cursorDotLastClick = os.clock()
-	cursorDotVisible = true
+	CD.lastClick = os.clock()
+	CD.visible = true
 end
 
 local function updateCursorDotSize()
@@ -457,24 +456,24 @@ RunService.RenderStepped:Connect(function()
 
 	-- تحديث الظهور حسب وضع القفل
 	if lock == "show" then
-		cursorDotVisible = true
+		CD.visible = true
 	elseif lock == "hide" then
-		cursorDotVisible = false
+		CD.visible = false
 	elseif lock == "auto" then
-		if mouseHeldCount > 0 then
+		if CD.heldCount > 0 then
 			-- زر ماوس ممسوك حالياً: النقطة تبقى ظاهرة ولا تبدأ عدّ الاختفاء
-			cursorDotVisible = true
-			cursorDotLastClick = os.clock()
+			CD.visible = true
+			CD.lastClick = os.clock()
 		elseif CONFIG.CURSOR_AUTO_HIDE then
-			if os.clock() - cursorDotLastClick > CONFIG.CURSOR_HIDE_DELAY then
-				cursorDotVisible = false
+			if os.clock() - CD.lastClick > CONFIG.CURSOR_HIDE_DELAY then
+				CD.visible = false
 			end
 		else
-			cursorDotVisible = true
+			CD.visible = true
 		end
 	end
 
-	cursorDot.Visible = CONFIG.SHOW_CURSOR and baseShow and cursorDotVisible
+	cursorDot.Visible = CONFIG.SHOW_CURSOR and baseShow and CD.visible
 	if cursorDot.Visible then
 		local o = probe.AbsolutePosition
 		cursorDot.Position = UDim2.fromOffset(virtualCursor.X - o.X, virtualCursor.Y - o.Y)
@@ -501,7 +500,7 @@ end
 -- لو المؤشر صار داخل زر (مثلًا بعد نقل زر عليه) نرجعه لمكان فاضي
 -- نوقفه طول ما زر ماوس ممسوك عشان ما يغيّر virtualCursor أثناء الضغطة (يسبب اختلاف موقع الرفع عن النزول)
 RunService.Heartbeat:Connect(function()
-	if touchMode == "pad" and not effectiveLock and not editMode and mouseHeldCount == 0 and blockedAt(virtualCursor) then
+	if touchMode == "pad" and not effectiveLock and not editMode and CD.heldCount == 0 and blockedAt(virtualCursor) then
 		local cam = Workspace.CurrentCamera
 		if cam then
 			local vp = cam.ViewportSize
@@ -524,6 +523,8 @@ end)
 --   CURSOR  = إصبع أول في منطقة فاضية → يحرك الماوس الوهمي
 --   CAMERA  = إصبع ثاني في منطقة فاضية → يحرك الكاميرا (RClick وهمي)
 --   IGNORED = إصبع فوق زر أو جويستك أو مجمّد → يتجاهله النظام
+-- (مغلّف بـ do...end عشان نحرر عدّاد المتغيرات المحلية للمستوى الأساسي)
+do
 
 local function tsInset()
 	return GuiService:GetGuiInset()
@@ -628,7 +629,7 @@ end
 -- touchLayer يستقبل كل لمسات الشاشة الفاضية
 touchLayer.InputBegan:Connect(function(input)
 	if editMode or not isPress(input) then return end
-	if touchFrozen then return end
+	if TB.frozen then return end
 
 	local sp = tsScreenPos(input)
 	if blockedAt(sp) then return end
@@ -712,6 +713,8 @@ UserInputService.InputChanged:Connect(function(input)
 	tsHandleMove(input)
 end)
 
+end -- نهاية do نظام اللمس المستقل
+
 -- ========== قفل الماوس + منظور أول + تدوير الكاميرا ==========
 local lastWant = false
 RunService.RenderStepped:Connect(function()
@@ -746,7 +749,7 @@ RunService.RenderStepped:Connect(function()
 	-- نظام "الصيد والتصحيح": أي لمسة ثانية (جويستك، أزرار) ممكن تخلّي روبلوكس
 	-- يسجّل مكانها كـ "مكان الماوس" الحقيقي. نراقب كل فريم ونصحح فوراً.
 	-- نوقفه طول ما زر ماوس ممسوك عشان ما يتعارض مع موقع الضغطة الثابت
-	if not want and not rightHeld and not editMode and not TS.cursor and not TS.camera and mouseHeldCount == 0 then
+	if not want and not rightHeld and not editMode and not TS.cursor and not TS.camera and CD.heldCount == 0 then
 		local expected = mp(virtualCursor)
 		local ok, real = pcall(function() return UserInputService:GetMouseLocation() end)
 		if ok and real then
@@ -1203,10 +1206,10 @@ local function buildMouseButton(label, size, button, plain)
 
 		-- نتتبع عدد أزرار الماوس الممسوكة عشان النقطة ما تختفي طول ما إصبعك عليها
 		if isDown then
-			mouseHeldCount += 1
+			CD.heldCount += 1
 			notifyCursorClick()
 		else
-			mouseHeldCount = math.max(mouseHeldCount - 1, 0)
+			CD.heldCount = math.max(CD.heldCount - 1, 0)
 			notifyCursorClick() -- نجدد العداد عشان تبقى ظاهرة ثانية وحدة بعد الرفع ثم تختفي
 		end
 
@@ -1473,7 +1476,7 @@ local function buildTouchFreeze(size)
 	toggleBtn.Position = UDim2.fromOffset(0, 0)
 	toggleBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
 	toggleBtn.BackgroundTransparency = 0.3
-	toggleBtn.Text = "🔒 " .. touchBlockCount
+	toggleBtn.Text = "🔒 " .. TB.count
 	toggleBtn.TextColor3 = Color3.new(1, 1, 1)
 	toggleBtn.Font = Enum.Font.SourceSansBold
 	toggleBtn.TextSize = 18
@@ -1516,21 +1519,21 @@ local function buildTouchFreeze(size)
 	local blockedNow = 0
 
 	local function refreshUI()
-		if touchBlockActive then
-			toggleBtn.Text = "🔓 " .. touchBlockCount .. " (" .. blockedNow .. ")"
+		if TB.active then
+			toggleBtn.Text = "🔓 " .. TB.count .. " (" .. blockedNow .. ")"
 			toggleBtn.BackgroundColor3 = Color3.fromRGB(180, 100, 0)
 		else
-			toggleBtn.Text = "🔒 " .. touchBlockCount
+			toggleBtn.Text = "🔒 " .. TB.count
 			toggleBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
 		end
 	end
 
 	toggleBtn.Activated:Connect(function()
 		if editMode then return end
-		touchBlockActive = not touchBlockActive
-		touchFrozen = touchBlockActive
+		TB.active = not TB.active
+		TB.frozen = TB.active
 		blockedNow = 0
-		if touchBlockActive then
+		if TB.active then
 			if held[touchLayer] then releaseBtn(touchLayer) end
 			if TS.camera then tsStopCamera() end
 			TS.cursor = nil
@@ -1541,24 +1544,24 @@ local function buildTouchFreeze(size)
 
 	plusBtn.Activated:Connect(function()
 		if editMode then return end
-		touchBlockCount = math.min(touchBlockCount + 1, 10)
+		TB.count = math.min(TB.count + 1, 10)
 		refreshUI()
 	end)
 
 	minusBtn.Activated:Connect(function()
 		if editMode then return end
-		touchBlockCount = math.max(touchBlockCount - 1, 1)
+		TB.count = math.max(TB.count - 1, 1)
 		refreshUI()
 	end)
 
 	-- نتابع عدد اللمسات المحجوبة فعلياً
 	UserInputService.TouchStarted:Connect(function()
-		if not touchBlockActive then return end
-		blockedNow = math.min(blockedNow + 1, touchBlockCount)
+		if not TB.active then return end
+		blockedNow = math.min(blockedNow + 1, TB.count)
 		refreshUI()
 	end)
 	UserInputService.TouchEnded:Connect(function()
-		if not touchBlockActive then return end
+		if not TB.active then return end
 		blockedNow = math.max(blockedNow - 1, 0)
 		refreshUI()
 	end)
@@ -1707,7 +1710,7 @@ end
 -- ما يغيّر شي عند السيرفر، ويأثر فقط على سكربتات تقرأ القيم بعد تشغيله.
 local spoofOn = false
 local spoofInstalled = false
-local fullPCOn = false  -- وضع PC الكامل (تمويه + إيقاف كاميرا اللمس + إيقاف جويستك روبلوكس)
+-- state.fullPC: وضع PC الكامل (تمويه + إيقاف كاميرا اللمس + إيقاف جويستك روبلوكس) يُقرأ من state مباشرة
 
 -- ========== وضع PC الكامل ==========
 -- يوقف نظام اللمس الافتراضي لروبلوكس كلياً ويحوّله لـ PC
@@ -1745,7 +1748,7 @@ local function applyFullPC(on)
 	-- نعيد تطبيق الإعدادات كل ما يتغيّر الكاركتر
 	local conn = player.CharacterAdded:Connect(function()
 		task.wait(0.5)
-		if not fullPCOn then return end
+		if not state.fullPC then return end
 		pcall(function()
 			if okUGS and UGS2 then
 				UGS2.TouchCameraMovementMode = Enum.TouchCameraMovementMode.Classic
@@ -1799,22 +1802,21 @@ end
 
 -- زر وضع PC الكامل
 local function buildFullPC(size)
-	local b = newButton(fullPCOn and "PC Full ✓" or "PC Full", size)
+	local b = newButton(state.fullPC and "PC Full ✓" or "PC Full", size)
 	b.TextSize = 16
-	b.BackgroundColor3 = fullPCOn and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(40, 40, 40)
+	b.BackgroundColor3 = state.fullPC and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(40, 40, 40)
 	b.Activated:Connect(function()
 		if editMode then return end
-		fullPCOn = not fullPCOn
+		state.fullPC = not state.fullPC
 		-- تشغيل التمويه تلقائياً مع وضع PC الكامل
-		if fullPCOn then
+		if state.fullPC then
 			installSpoof()
 			spoofOn = true
 		end
-		applyFullPC(fullPCOn)
-		b.Text = fullPCOn and "PC Full ✓" or "PC Full"
-		b.BackgroundColor3 = fullPCOn and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(40, 40, 40)
+		applyFullPC(state.fullPC)
+		b.Text = state.fullPC and "PC Full ✓" or "PC Full"
+		b.BackgroundColor3 = state.fullPC and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(40, 40, 40)
 		-- نحفظ الحالة
-		state.fullPC = fullPCOn
 		saveState()
 	end)
 	return b
@@ -2798,7 +2800,7 @@ do
 		CONFIG.CURSOR_LOCK = lockModes[(idx % #lockModes) + 1]
 		lockBtn.Text = lockLabels[CONFIG.CURSOR_LOCK]
 		state.cursorLock = CONFIG.CURSOR_LOCK
-		if CONFIG.CURSOR_LOCK == "auto" then cursorDotVisible = true end
+		if CONFIG.CURSOR_LOCK == "auto" then CD.visible = true end
 		saveState()
 	end)
 
@@ -3139,20 +3141,20 @@ local function panelButton(parent, text, yPos)
 end
 
 -- زر PC Full في الإعدادات العامة
-local fullPCBtn = panelButton(generalFrame, fullPCOn and "PC Full ✓ (شغّال)" or "PC Full (إيقاف لمس روبلوكس)", 142)
+local fullPCBtn = panelButton(generalFrame, state.fullPC and "PC Full ✓ (شغّال)" or "PC Full (إيقاف لمس روبلوكس)", 142)
 fullPCBtn.Size = UDim2.new(1, 0, 0, 36)
 fullPCBtn.Position = UDim2.new(0, 0, 0, 142)
-fullPCBtn.BackgroundColor3 = fullPCOn and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(60, 60, 60)
+fullPCBtn.BackgroundColor3 = state.fullPC and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(60, 60, 60)
 fullPCBtn.Activated:Connect(function()
-	fullPCOn = not fullPCOn
-	if fullPCOn then
+	state.fullPC = not state.fullPC
+	if state.fullPC then
 		installSpoof()
 		spoofOn = true
 	end
-	applyFullPC(fullPCOn)
-	fullPCBtn.Text = fullPCOn and "PC Full ✓ (شغّال)" or "PC Full (إيقاف لمس روبلوكس)"
-	fullPCBtn.BackgroundColor3 = fullPCOn and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(60, 60, 60)
-	state.fullPC = fullPCOn
+	applyFullPC(state.fullPC)
+	fullPCBtn.Text = state.fullPC and "PC Full ✓ (شغّال)" or "PC Full (إيقاف لمس روبلوكس)"
+	fullPCBtn.BackgroundColor3 = state.fullPC and Color3.fromRGB(0, 150, 80) or Color3.fromRGB(60, 60, 60)
+	state.fullPC = state.fullPC
 	saveState()
 end)
 
@@ -3862,7 +3864,7 @@ if state.cursorHideDelay then CONFIG.CURSOR_HIDE_DELAY = tonumber(state.cursorHi
 
 -- استعادة وضع PC الكامل من الحفظ
 if state.fullPC then
-	fullPCOn = true
+	state.fullPC = true
 	installSpoof()
 	spoofOn = true
 	applyFullPC(true)
